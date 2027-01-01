@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import toga
+from toga.platform import current_platform
 from toga.style import Pack
 from toga.style.pack import COLUMN, ROW
 
@@ -134,15 +135,88 @@ class StudyAssistantApp(toga.App):
 
         self._set_root(root)
 
-    async def _open_book_dialog(self, _widget) -> None:
+    async def _pick_android_document(self) -> Path | None:
+        """Open Android native document picker via ACTION_OPEN_DOCUMENT and copy stream locally."""
+        from java import jarray, jbyte, jclass  # type: ignore
+
+        Intent = jclass("android.content.Intent")
+        OpenableColumns = jclass("android.provider.OpenableColumns")
+        MainActivity = jclass("org.beeware.android.MainActivity")
+        context = MainActivity.singletonThis
+
+        intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.setType("*/*")
+        JString = jclass("java.lang.String")
+        mime_arr = jarray(JString)([
+            "application/pdf",
+            "application/epub+zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "text/plain",
+        ])
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, mime_arr)
+
+        chooser = Intent.createChooser(intent, tr("فتح كتاب (PDF / EPUB / DOCX / TXT)"))
+        results = await self._impl.intent_result(chooser)
+        if not results:
+            return None
+        data_intent = results.get("resultData")
+        if data_intent is None:
+            return None
+        uri = data_intent.getData()
+        if uri is None:
+            return None
+
+        resolver = context.getContentResolver()
+        display_name = "book.txt"
+        cursor = resolver.query(uri, None, None, None, None)
+        if cursor is not None:
+            try:
+                if cursor.moveToFirst():
+                    idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if idx >= 0:
+                        raw_name = str(cursor.getString(idx) or "").strip()
+                        if raw_name:
+                            display_name = raw_name
+            finally:
+                cursor.close()
+
+        safe_name = Path(display_name).name or "book.txt"
+        dest_dir = Path(self.paths.data) / "books"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / safe_name
+
+        in_stream = resolver.openInputStream(uri)
+        if in_stream is None:
+            raise OSError("Cannot open selected document stream.")
+        buf = jarray(jbyte)(16384)
         try:
-            selected = await self.main_window.dialog(
-                toga.OpenFileDialog(
-                    title=tr("فتح كتاب (PDF / EPUB / DOCX / TXT)"),
-                    file_types=["pdf", "epub", "docx", "txt"],
+            with dest_path.open("wb") as out_f:
+                while True:
+                    read_count = in_stream.read(buf)
+                    if read_count <= 0:
+                        break
+                    out_f.write(bytes(buf)[:read_count])
+        finally:
+            in_stream.close()
+        return dest_path
+
+    async def _open_book_dialog(self, _widget) -> None:
+        selected = None
+        try:
+            if current_platform == "android":
+                selected = await self._pick_android_document()
+            else:
+                selected = await self.main_window.dialog(
+                    toga.OpenFileDialog(
+                        title=tr("فتح كتاب (PDF / EPUB / DOCX / TXT)"),
+                        file_types=["pdf", "epub", "docx", "txt"],
+                    )
                 )
+        except Exception as exc:
+            await self.main_window.dialog(
+                toga.ErrorDialog("Study Assistant", tr("تعذّر فتح الكتاب: {v0}", v0=str(exc)))
             )
-        except Exception:
             return
         if not selected:
             return
